@@ -2,6 +2,7 @@ birdnet
 pyroomacoustics
 scipy
 numpy
+pandas
 soundfile
 streamlit
 plotly
