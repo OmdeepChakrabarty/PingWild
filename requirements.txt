@@ -1,0 +1,8 @@
+birdnet
+pyroomacoustics
+scipy
+numpy
+soundfile
+streamlit
+plotly
+pytest
