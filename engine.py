@@ -1,3 +1,4 @@
+
 """Multi-Taxa Acoustic Endangered Species Detector & Conservation Radar.
 
 Engine module: all backend logic in one clean, typed Python 3.10+ module.
@@ -8,6 +9,7 @@ from __future__ import annotations
 import csv
 import math
 import os
+import tempfile
 import urllib.request
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -18,7 +20,10 @@ from scipy.optimize import least_squares
 from scipy.signal import butter, sosfilt
 import pyroomacoustics as pra
 
-import birdnet
+try:
+    import birdnet
+except ImportError:  # pragma: no cover
+    birdnet = None  # type: ignore[assignment]
 
 # ---------------------------------------------------------------------------
 # Constants
@@ -45,6 +50,11 @@ SENSOR_POSITIONS = np.array([[0.0, 0.0], [30.0, 0.0], [30.0, 30.0], [0.0, 30.0]]
 
 ARRAY_CENTER = np.array([15.0, 15.0])
 
+SOUND_SPEEDS: Dict[str, float] = {
+    "air": 343.0,
+    "water": 1480.0,
+}
+
 BANDPASS_PARAMS: Dict[str, Tuple[float, float]] = {
     "MAMMALIA": (80.0, 2500.0),
     "THREAT": (80.0, 2500.0),
@@ -53,13 +63,20 @@ BANDPASS_PARAMS: Dict[str, Tuple[float, float]] = {
     "REPTILIA": (800.0, 8000.0),
     "INSECTA": (2500.0, 14000.0),
     "FISH": (800.0, 8000.0),
+    "ACTINOPTERYGII": (800.0, 8000.0),
+    "CHONDRICHTHYES": (80.0, 2500.0),
     "default": (80.0, 2500.0),
 }
 
 
+def get_sound_speed(medium: str = "air") -> float:
+    """Return propagation speed (m/s) for the selected acoustic medium."""
+    return SOUND_SPEEDS.get(medium.lower().strip(), 343.0)
+
+
 # ---------------------------------------------------------------------------
 # GCC-PHAT and TDOA Localization
-# -------------------------------------------------------------------------
+# ---------------------------------------------------------------------------
 
 
 def gcc_phat_3pt(sig1: np.ndarray, sig2: np.ndarray, fs: float) -> float:
@@ -106,9 +123,11 @@ def solve_tdoa_least_squares(
     tdovas: np.ndarray,
     sensor_positions: np.ndarray,
     array_center: np.ndarray = ARRAY_CENTER,
+    speed_of_sound: float = 343.0,
 ) -> Tuple[float, float]:
+    """Solve 2D source coordinates from pairwise TDOAs using Levenberg-Marquardt."""
     n_sensors = sensor_positions.shape[0]
-    x0 = np.array([0.0, 0.0])
+    x0 = np.array([float(array_center[0]), float(array_center[1])])
 
     def residuals(p: np.ndarray, tdovas: np.ndarray, positions: np.ndarray) -> np.ndarray:
         x, y = p
@@ -116,7 +135,7 @@ def solve_tdoa_least_squares(
         for i in range(1, n_sensors):
             d0 = np.hypot(x - positions[0, 0], y - positions[0, 1])
             di = np.hypot(x - positions[i, 0], y - positions[i, 1])
-            predicted = (di - d0) / 343.0
+            predicted = (di - d0) / speed_of_sound
             residuals_list.append(predicted - tdovas[i - 1])
         return np.array(residuals_list)
 
@@ -136,6 +155,7 @@ def localize_tdoa(
     audio_channels: List[np.ndarray],
     fs: float,
     taxon_class: str,
+    medium: str = "air",
 ) -> Dict[str, Any]:
     """Localize a sound source using taxon-bandpassed GCC-PHAT."""
     n_sensors = len(audio_channels)
@@ -146,16 +166,25 @@ def localize_tdoa(
             "bearing": 0.0,
             "distance": 0.0,
             "method": "mono_fallback",
+            "medium": medium,
+            "speed_of_sound": get_sound_speed(medium),
         }
+    speed = get_sound_speed(medium)
+    active_positions = SENSOR_POSITIONS[:n_sensors]
     filtered_channels = []
-    for ch in audio_channels:
-        filtered = apply_bandpass_filter(ch, fs, taxon_class)
+    for ch in audio_channels[: len(active_positions)]:
+        filtered = apply_bandpass_filter(ch, int(fs), taxon_class)
         filtered_channels.append(filtered)
-    tdovas = np.zeros(n_sensors - 1)
-    for i in range(1, n_sensors):
+    tdovas = np.zeros(len(filtered_channels) - 1)
+    for i in range(1, len(filtered_channels)):
         tau = gcc_phat_3pt(filtered_channels[0], filtered_channels[i], fs)
         tdovas[i - 1] = tau
-    est_x, est_y = solve_tdoa_least_squares(tdovas, SENSOR_POSITIONS, ARRAY_CENTER)
+    est_x, est_y = solve_tdoa_least_squares(
+        tdovas,
+        active_positions,
+        ARRAY_CENTER,
+        speed_of_sound=speed,
+    )
     # Convert absolute coords to array-center-relative
     dx = est_x - ARRAY_CENTER[0]
     dy = est_y - ARRAY_CENTER[1]
@@ -164,12 +193,15 @@ def localize_tdoa(
     bearing = math.degrees(theta) % 360.0
     distance = math.hypot(dx, dy)
     return {
-        "est_x": dx,
-        "est_y": dy,
+        "est_x": float(dx),
+        "est_y": float(dy),
         "bearing": float(bearing),
         "distance": float(distance),
         "method": "gcc_phat_tdoa",
+        "medium": medium,
+        "speed_of_sound": speed,
     }
+
 
 def get_bandpass_order(taxon_class: str, fs: int) -> Tuple[int, float, float]:
     low, high = BANDPASS_PARAMS.get(taxon_class, BANDPASS_PARAMS["default"])
@@ -203,8 +235,16 @@ def estimate_mono_proximity(
     late_energy = np.sum(late_audio ** 2) if len(late_audio) > 0 else 1e-10
     drr = early_energy / late_energy if late_energy > 0 else float("inf")
     drr_db = 10.0 * math.log10(drr) if drr > 0 else float("inf")
-    rolloff_thresholds = {"MAMMALIA": 4000.0, "THREAT": 4000.0, "AVES": 8000.0, "AMPHIBIA": 8000.0, "REPTILIA": 8000.0, "INSECTA": 12000.0, "FISH": 4000.0}
-    threshold = rolloff_thresholds.get(taxon_class, 4000.0)
+    rolloff_thresholds = {
+        "MAMMALIA": 4000.0,
+        "THREAT": 4000.0,
+        "AVES": 8000.0,
+        "AMPHIBIA": 8000.0,
+        "REPTILIA": 8000.0,
+        "INSECTA": 12000.0,
+        "FISH": 4000.0,
+    }
+    _ = rolloff_thresholds.get(taxon_class, 4000.0)
     N = len(audio)
     fft_vals = np.fft.rfft(audio)
     magnitudes = np.abs(fft_vals)
@@ -223,11 +263,14 @@ def estimate_mono_proximity(
         proximity = "Far (> 50 m)"
     return {"proximity": proximity, "drr_db": float(drr_db), "rolloff_freq": float(rolloff_freq)}
 
-class AngularKalmanTracker:
-    """Adapter from _refs/doa-python: smooth compass bearing across frames.
 
-    Handles 0°/360° wrap-around via shortest signed angular residual:
+class AngularKalmanTracker:
+    """Smooth compass bearing across frames with 0°/360° wrap-around handling.
+
+    Uses shortest signed angular residual:
       ((meas - pred + 180) % 360) - 180
+    and adds process noise at each prediction step so the filter remains
+    responsive to moving acoustic targets over long sequences.
     """
 
     def __init__(self, process_noise: float = 0.1, measurement_noise: float = 1.0):
@@ -238,23 +281,29 @@ class AngularKalmanTracker:
         self.covariance: float = 1.0
 
     def update(self, measurement: float) -> float:
-        if not self.initialized:
-            self.estimate = measurement % 360
+        if not self.initialized or self.estimate is None:
+            self.estimate = measurement % 360.0
             if self.estimate < 0:
-                self.estimate += 360
+                self.estimate += 360.0
             self.initialized = True
             return self.estimate
+
+        # Prediction step: propagate uncertainty with process noise
         predicted = self.estimate
+        predicted_covariance = self.covariance + self.process_noise
+
+        # Measurement update step with shortest angular residual
         residual = ((measurement - predicted + 180.0) % 360.0) - 180.0
         if residual > 180.0:
             residual -= 360.0
         if residual <= -180.0:
             residual += 360.0
-        K = self.covariance / (self.covariance + self.measurement_noise)
-        self.estimate = (predicted + K * residual) % 360
+
+        K = predicted_covariance / (predicted_covariance + self.measurement_noise)
+        self.estimate = (predicted + K * residual) % 360.0
         if self.estimate < 0:
-            self.estimate += 360
-        self.covariance = (1.0 - K) * self.covariance
+            self.estimate += 360.0
+        self.covariance = (1.0 - K) * predicted_covariance
         return self.estimate
 
     def reset(self) -> None:
@@ -263,9 +312,182 @@ class AngularKalmanTracker:
         self.covariance = 1.0
 
 
+# ---------------------------------------------------------------------------
+# BirdNET Compatibility Helpers & Few-Shot Matching
+# ---------------------------------------------------------------------------
+
+
+def _encode_audio_birdnet(model: Any, audio: np.ndarray, fs: int) -> np.ndarray:
+    """Encode audio into an embedding vector across BirdNET V3.0 API variants."""
+    try:
+        encoding = model.encode(audio, fs=fs)
+    except (TypeError, ValueError):
+        tmp_path: Optional[str] = None
+        try:
+            with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tmp:
+                tmp_path = tmp.name
+            sf.write(tmp_path, audio, fs)
+            encoding = model.encode(tmp_path)
+        finally:
+            if tmp_path and os.path.exists(tmp_path):
+                os.remove(tmp_path)
+
+    arr = np.asarray(encoding, dtype=np.float32)
+    if arr.ndim > 1:
+        arr = arr.reshape(-1, arr.shape[-1]).mean(axis=0)
+    return arr
+
+
+def _split_birdnet_label(raw_label: str) -> Tuple[str, str]:
+    """Parse BirdNET 'Genus species_Common Name' labels into (scientific, common)."""
+    cleaned = raw_label.strip()
+    if "_" in cleaned:
+        sci_part, common_part = cleaned.split("_", 1)
+        return sci_part.strip(), common_part.strip()
+    return cleaned, cleaned.title()
+
+
+def _normalize_birdnet_predictions(raw_preds: Any) -> List[Dict[str, Any]]:
+    """Normalize BirdNET predictions across dataframe, object, dict, or tuple outputs."""
+    if raw_preds is None:
+        return []
+
+    records: List[Dict[str, Any]] = []
+
+    if hasattr(raw_preds, "to_dataframe"):
+        df = raw_preds.to_dataframe()
+        for row in df.to_dict(orient="records"):
+            label = str(
+                row.get("species_name")
+                or row.get("label")
+                or row.get("species")
+                or ""
+            )
+            score = float(row.get("confidence", row.get("score", 0.0)))
+            start_t = float(row.get("start_time", row.get("start", 0.0)))
+            end_t = float(row.get("end_time", row.get("end", start_t + 3.0)))
+            records.append(
+                {
+                    "label": label,
+                    "scientific_name": row.get("scientific_name"),
+                    "score": score,
+                    "start_time": start_t,
+                    "end_time": end_t,
+                }
+            )
+        return records
+
+    if isinstance(raw_preds, np.ndarray):
+        return []
+
+    for item in raw_preds:
+        if isinstance(item, dict):
+            label = str(
+                item.get("species_name")
+                or item.get("label")
+                or item.get("species")
+                or ""
+            )
+            score = float(item.get("confidence", item.get("score", 0.0)))
+            start_t = float(item.get("start_time", item.get("start", 0.0)))
+            end_t = float(item.get("end_time", item.get("end", start_t + 3.0)))
+            records.append(
+                {
+                    "label": label,
+                    "scientific_name": item.get("scientific_name"),
+                    "score": score,
+                    "start_time": start_t,
+                    "end_time": end_t,
+                }
+            )
+        elif isinstance(item, (tuple, list)) and len(item) >= 2:
+            label = str(item[0])
+            score = float(item[1])
+            start_t = float(item[2]) if len(item) > 2 else 0.0
+            end_t = float(item[3]) if len(item) > 3 else start_t + 3.0
+            records.append(
+                {
+                    "label": label,
+                    "scientific_name": None,
+                    "score": score,
+                    "start_time": start_t,
+                    "end_time": end_t,
+                }
+            )
+        else:
+            label = str(
+                getattr(item, "species_name", "")
+                or getattr(item, "label", "")
+                or ""
+            )
+            score = float(getattr(item, "score", getattr(item, "confidence", 0.0)))
+            start_t = float(getattr(item, "start_time", getattr(item, "start", getattr(item, "time", 0.0))))
+            if hasattr(item, "end_time"):
+                end_t = float(getattr(item, "end_time"))
+            elif hasattr(item, "end"):
+                end_t = float(getattr(item, "end"))
+            elif hasattr(item, "duration"):
+                end_t = start_t + float(getattr(item, "duration"))
+            else:
+                end_t = start_t + 3.0
+            records.append(
+                {
+                    "label": label,
+                    "scientific_name": getattr(item, "scientific_name", None),
+                    "score": score,
+                    "start_time": start_t,
+                    "end_time": end_t,
+                }
+            )
+
+    return records
+
+
+def _run_birdnet_predict(
+    model: Any,
+    audio: np.ndarray,
+    fs: int,
+    lat: Optional[float] = None,
+    lon: Optional[float] = None,
+    week: Optional[int] = None,
+) -> List[Dict[str, Any]]:
+    """Invoke BirdNET V3.0 prediction with optional geo-filtering and path fallback."""
+    if not hasattr(model, "predict"):
+        return []
+
+    geo_kwargs: Dict[str, Any] = {}
+    if lat is not None and lon is not None:
+        geo_kwargs["lat"] = float(lat)
+        geo_kwargs["lon"] = float(lon)
+    if week is not None:
+        geo_kwargs["week"] = int(week)
+
+    raw_preds: Any = None
+    try:
+        try:
+            raw_preds = model.predict(audio, fs=fs, **geo_kwargs)
+        except TypeError:
+            raw_preds = model.predict(audio, fs=fs)
+    except (TypeError, ValueError):
+        tmp_path: Optional[str] = None
+        try:
+            with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tmp:
+                tmp_path = tmp.name
+            sf.write(tmp_path, audio, fs)
+            try:
+                raw_preds = model.predict(tmp_path, **geo_kwargs)
+            except TypeError:
+                raw_preds = model.predict(tmp_path)
+        finally:
+            if tmp_path and os.path.exists(tmp_path):
+                os.remove(tmp_path)
+
+    return _normalize_birdnet_predictions(raw_preds)
+
+
 def load_custom_embeddings(custom_dir: Path = Path("data/custom_species")) -> Dict[str, Dict[str, np.ndarray]]:
     embeddings: Dict[str, Dict[str, np.ndarray]] = {}
-    if not custom_dir.exists():
+    if not custom_dir.exists() or birdnet is None:
         return embeddings
     for species_folder in sorted(custom_dir.iterdir()):
         if not species_folder.is_dir():
@@ -282,9 +504,7 @@ def load_custom_embeddings(custom_dir: Path = Path("data/custom_species")) -> Di
                     audio = audio.mean(axis=1)
                 if not hasattr(load_custom_embeddings, "_model"):
                     load_custom_embeddings._model = birdnet.load("acoustic", "3.0", "onnx")
-                encoding = load_custom_embeddings._model.encode(audio, fs=fs)
-                if encoding.ndim == 2:
-                    encoding = encoding.mean(axis=0)
+                encoding = _encode_audio_birdnet(load_custom_embeddings._model, audio, fs)
                 species_embeddings.append(encoding.astype(np.float32))
             except Exception as e:
                 print(f"Warning: could not embed {wav_file}: {e}")
@@ -308,16 +528,13 @@ def match_custom_species(
     custom_embeddings: Dict[str, Dict[str, np.ndarray]],
     threshold: float = 0.78,
 ) -> Optional[Dict[str, Any]]:
-    if not custom_embeddings:
+    if not custom_embeddings or birdnet is None:
         return None
     if not hasattr(match_custom_species, "_model"):
         match_custom_species._model = birdnet.load("acoustic", "3.0", "onnx")
     if audio.ndim > 1:
         audio = audio.mean(axis=1)
-    encoding = match_custom_species._model.encode(audio, fs=fs)
-    if encoding.ndim == 2:
-        encoding = encoding.mean(axis=0)
-    encoding = encoding.astype(np.float32)
+    encoding = _encode_audio_birdnet(match_custom_species._model, audio, fs)
     norm_enc = np.linalg.norm(encoding)
     if norm_enc > 0:
         encoding = encoding / norm_enc
@@ -326,7 +543,7 @@ def match_custom_species(
         emb = data["embedding"]
         emb_norm = np.linalg.norm(emb)
         if emb_norm > 0:
-            cos_sim = np.dot(encoding, emb) / (norm_enc * emb_norm)
+            cos_sim = float(np.dot(encoding, emb) / (norm_enc * emb_norm))
         else:
             cos_sim = 0.0
         if cos_sim >= threshold:
@@ -337,7 +554,7 @@ def match_custom_species(
     species_name, similarity = best_match
     return {
         "scientific_name": species_name,
-        "common_name": species_name.replace("_", " "),
+        "common_name": species_name.replace("_", " ").title(),
         "confidence": float(similarity),
         "event_type": "endangered_species",
         "is_custom_match": True,
@@ -367,6 +584,8 @@ class MultiTaxaDetector:
         self._birdnet_model_type: Optional[str] = None
 
     def _get_birdnet_model(self, model_type: str = "acoustic") -> Any:
+        if birdnet is None:
+            raise RuntimeError("birdnet package is not installed.")
         if self._birdnet_model is None or self._birdnet_model_type != model_type:
             self._birdnet_model = birdnet.load(model_type, "3.0", "onnx")
             self._birdnet_model_type = model_type
@@ -389,16 +608,23 @@ class MultiTaxaDetector:
         lat: Optional[float] = None,
         lon: Optional[float] = None,
         week: Optional[int] = None,
+        confidence_threshold: float = 0.5,
     ) -> List[Dict[str, Any]]:
         """Run multi-taxa + threat detection on audio."""
-        model = self._get_birdnet_model("acoustic")
+        if audio.ndim > 1:
+            audio = audio.mean(axis=1)
+
+        detections: List[Dict[str, Any]] = []
         try:
-            if hasattr(model, "predict"):
-                detections = model.predict(audio, fs=fs)
-            elif hasattr(model, "encode"):
-                detections = model.encode(audio, fs=fs)
-            else:
-                detections = []
+            model = self._get_birdnet_model("acoustic")
+            detections = _run_birdnet_predict(
+                model,
+                audio,
+                fs,
+                lat=lat,
+                lon=lon,
+                week=week,
+            )
         except Exception as e:
             print(f"BirdNET prediction error: {e}")
             detections = []
@@ -419,42 +645,52 @@ class MultiTaxaDetector:
             "fish": "ACTINOPTERYGII",
         }
 
+        redlist = self._get_redlist()
+
         for det in detections:
             try:
-                label = getattr(det, "label", "").lower() if hasattr(det, "label") else ""
-                score = float(getattr(det, "score", getattr(det, "confidence", 0.0)))
-                start_time = float(getattr(det, "start", getattr(det, "time", 0.0)))
-                end_time = float(getattr(det, "end", getattr(det, "duration", 0.0))) + start_time
-                if score < 0.5:
+                raw_label = det.get("label", "")
+                label_lower = raw_label.lower()
+                score = float(det.get("score", 0.0))
+                start_time = float(det.get("start_time", 0.0))
+                end_time = float(det.get("end_time", start_time + 3.0))
+                if score < confidence_threshold:
                     continue
-                is_threat = any(threat_kw in label for threat_kw in threat_keywords)
+
+                parsed_sci, parsed_common = _split_birdnet_label(raw_label)
+                sci_name = det.get("scientific_name") or parsed_sci or raw_label
+                common_name = parsed_common if parsed_common else (raw_label.title() if raw_label else "Unknown")
+
+                is_threat = any(threat_kw in label_lower for threat_kw in threat_keywords)
                 taxon_class = "THREAT" if is_threat else "AVES"
                 event_type = "threat" if is_threat else "endangered_species"
-                common_name = label.title() if label else "Unknown"
+
                 for keyword, cls in class_map.items():
-                    if keyword in label:
+                    if keyword in label_lower:
                         taxon_class = cls
                         break
-                redlist = self._get_redlist()
-                sci_name = getattr(det, "scientific_name", None) or label or None
-                if sci_name:
-                    sci_lower = sci_name.lower().strip()
-                    red_entry = check_species(sci_lower, redlist)
-                else:
-                    red_entry = None
+
+                red_entry = None
+                if sci_name and not is_threat:
+                    sci_norm = sci_name.lower().strip().replace(" ", "_")
+                    red_entry = check_species(sci_norm, redlist)
+
                 if red_entry is not None:
                     iucn_category = red_entry["category"]
                     taxon_class = red_entry["taxon_class"]
-                    common_name = red_entry["scientific_name"]
+                    if not parsed_common or parsed_common.lower() == parsed_sci.lower():
+                        common_name = red_entry["scientific_name"].replace("_", " ").title()
                 else:
-                    iucn_category = "DD"
+                    iucn_category = "-" if is_threat else "DD"
+
                 if red_entry is not None and red_entry["is_threatened"]:
                     event_type = "endangered_species"
                 elif is_threat:
                     event_type = "threat"
+
                 event = {
                     "common_name": common_name,
-                    "scientific_name": red_entry["scientific_name"] if red_entry else sci_name or common_name,
+                    "scientific_name": red_entry["scientific_name"] if red_entry else str(sci_name),
                     "taxon_class": taxon_class,
                     "iucn_category": iucn_category,
                     "event_type": event_type,
@@ -472,11 +708,12 @@ class MultiTaxaDetector:
         if custom_emb:
             chunk_duration = 1.0
             chunk_size = int(fs * chunk_duration)
-            for start in range(0, len(audio) - chunk_size, chunk_size):
+            for start in range(0, max(1, len(audio) - chunk_size + 1), chunk_size):
                 chunk = audio[start : start + chunk_size]
+                if len(chunk) < chunk_size // 2:
+                    continue
                 custom_match = match_custom_species(chunk, fs, custom_emb)
                 if custom_match is not None:
-                    redlist = self._get_redlist()
                     sci_name = custom_match["scientific_name"]
                     red_entry = check_species(sci_name, redlist)
                     if red_entry:
@@ -486,8 +723,12 @@ class MultiTaxaDetector:
                         custom_match["iucn_category"] = "DD"
                         custom_match["is_threatened"] = False
                     custom_match["start_time"] = round(start / fs, 4)
-                    custom_match["end_time"] = round((start + chunk_size) / fs, 4)
-                    custom_match["common_name"] = red_entry["scientific_name"] if red_entry else custom_match["common_name"]
+                    custom_match["end_time"] = round(min(len(audio), start + chunk_size) / fs, 4)
+                    custom_match["common_name"] = (
+                        red_entry["scientific_name"].replace("_", " ").title()
+                        if red_entry
+                        else custom_match["common_name"]
+                    )
                     custom_match["scientific_name"] = sci_name
                     custom_match["taxon_class"] = red_entry["taxon_class"] if red_entry else "AVES"
                     custom_match["event_type"] = "endangered_species"
@@ -495,11 +736,25 @@ class MultiTaxaDetector:
 
         return events
 
-    def detect_from_wav(self, wav_path: Path) -> List[Dict[str, Any]]:
+    def detect_from_wav(
+        self,
+        wav_path: Path,
+        lat: Optional[float] = None,
+        lon: Optional[float] = None,
+        week: Optional[int] = None,
+        confidence_threshold: float = 0.5,
+    ) -> List[Dict[str, Any]]:
         audio, fs = sf.read(str(wav_path), dtype="float32")
         if audio.ndim > 1:
             audio = audio.mean(axis=1)
-        return self.detect(audio, fs)
+        return self.detect(
+            audio,
+            fs,
+            lat=lat,
+            lon=lon,
+            week=week,
+            confidence_threshold=confidence_threshold,
+        )
 
 
 def _download_redlist(dst_path: Path) -> None:
@@ -576,7 +831,7 @@ def load_redlist(data_dir: Path = Path("data")) -> Dict[str, Dict[str, Any]]:
 
 
 def check_species(scientific_name: str, redlist: Dict[str, Dict[str, Any]]) -> Optional[Dict[str, Any]]:
-    normalized = scientific_name.lower().strip()
+    normalized = scientific_name.lower().strip().replace(" ", "_")
     match = redlist.get(normalized)
     if match is None:
         for k, v in redlist.items():
@@ -607,7 +862,7 @@ def simulate_sensor_array(
       - true_positions: list of (x, y) tuples
       - sensor_positions: numpy array of sensor coordinates
     """
-    speed = 343.0 if medium == "air" else 1480.0
+    speed = get_sound_speed(medium)
 
     # Create 2D anechoic room
     room = pra.AnechoicRoom(dim=2, fs=fs, sigma2_awgn=sigma2_awgn if sigma2_awgn > 0 else None)
@@ -639,6 +894,36 @@ def simulate_sensor_array(
 
 
 # ---------------------------------------------------------------------------
+# Taxon Filter Helper
+# ---------------------------------------------------------------------------
+
+
+def filter_events_by_taxon(
+    events: List[Dict[str, Any]],
+    taxon_filters: Optional[Dict[str, bool]] = None,
+) -> List[Dict[str, Any]]:
+    """Filter detection events using UI taxon toggle flags."""
+    if not taxon_filters:
+        return events
+
+    normalized_filters = {k.upper(): v for k, v in taxon_filters.items()}
+    filtered: List[Dict[str, Any]] = []
+    for ev in events:
+        taxon = str(ev.get("taxon_class", "")).upper()
+        ev_type = str(ev.get("event_type", "")).lower()
+        if taxon == "THREAT" or ev_type == "threat":
+            if normalized_filters.get("THREATS", True):
+                filtered.append(ev)
+        elif taxon in {"ACTINOPTERYGII", "CHONDRICHTHYES", "FISH"}:
+            if normalized_filters.get("FISH", True):
+                filtered.append(ev)
+        else:
+            if normalized_filters.get(taxon, True):
+                filtered.append(ev)
+    return filtered
+
+
+# ---------------------------------------------------------------------------
 # Unified Pipeline
 # ---------------------------------------------------------------------------
 
@@ -647,46 +932,62 @@ def run_pipeline(
     wav_path: Path,
     data_dir: Path = Path("data"),
     medium: str = "air",
+    lat: Optional[float] = None,
+    lon: Optional[float] = None,
+    week: Optional[int] = None,
+    confidence_threshold: float = 0.5,
+    taxon_filters: Optional[Dict[str, bool]] = None,
 ) -> Dict[str, Any]:
-    """Unified pipeline: auto-detects 1-channel vs 4-channel WAV input,
+    """Unified pipeline: auto-detects 1-channel vs multi-channel WAV input,
     runs multi-taxa + threat detection, localizes each slice independently
-    with its taxon bandpass filter, updates the Kalman tracker, and returns
-    structured results.
+    with its taxon bandpass filter and medium sound speed, updates the Kalman
+    tracker, and returns structured results.
     """
     detector = MultiTaxaDetector(data_dir=data_dir)
-    audio, fs = sf.read(str(wav_path), dtype="float32")
-    if audio.ndim > 1:
-        audio = audio.mean(axis=1)
+    raw_audio, fs = sf.read(str(wav_path), dtype="float32")
 
-    events = detector.detect_from_wav(wav_path)
+    if raw_audio.ndim == 1:
+        n_channels = 1
+        channel_arrays = [raw_audio]
+        mono_audio = raw_audio
+    else:
+        n_channels = raw_audio.shape[1]
+        channel_arrays = [raw_audio[:, c] for c in range(n_channels)]
+        mono_audio = raw_audio.mean(axis=1)
+
+    events = detector.detect(
+        mono_audio,
+        fs,
+        lat=lat,
+        lon=lon,
+        week=week,
+        confidence_threshold=confidence_threshold,
+    )
+    events = filter_events_by_taxon(events, taxon_filters)
     trackers: Dict[str, AngularKalmanTracker] = {}
 
     for event in events:
         taxon_class = event["taxon_class"]
         win_start = max(0, int(event["start_time"] * fs) - int(0.05 * fs))
-        win_end = min(len(audio), int(event["end_time"] * fs) + int(0.05 * fs))
+        win_end = min(len(mono_audio), int(event["end_time"] * fs) + int(0.05 * fs))
         if win_end <= win_start:
-            continue
-        slice_audio = audio[win_start:win_end]
+            win_start = 0
+            win_end = len(mono_audio)
+        slice_audio = mono_audio[win_start:win_end]
 
-        if len(audio) < 4 * fs:
+        if n_channels < 2:
             prox = estimate_mono_proximity(slice_audio, fs, taxon_class)
             event["proximity"] = prox["proximity"]
             event["drr_db"] = prox["drr_db"]
-            species_key = event["scientific_name"]
-            if species_key not in trackers:
-                trackers[species_key] = AngularKalmanTracker(
-                    process_noise=0.1,
-                    measurement_noise=1.0,
-                )
-            event["bearing"] = 0.0
-            event["distance"] = 0.0
+            event["rolloff_freq"] = prox["rolloff_freq"]
+            event["localization_method"] = "mono_proximity"
+            event["bearing"] = None
+            event["distance"] = None
         else:
-            bp_slice = apply_bandpass_filter(slice_audio, fs, taxon_class)
-            delay_samples = int(0.01 * fs)
-            ch2 = np.roll(slice_audio, delay_samples)
-            ch2[: abs(delay_samples)] = 0
-            loc = localize_tdoa([bp_slice, ch2], fs, taxon_class)
+            slice_channels = [
+                ch[win_start:win_end] for ch in channel_arrays[: len(SENSOR_POSITIONS)]
+            ]
+            loc = localize_tdoa(slice_channels, fs, taxon_class, medium=medium)
             event["est_x"] = loc["est_x"]
             event["est_y"] = loc["est_y"]
             event["bearing"] = loc["bearing"]
@@ -698,13 +999,11 @@ def run_pipeline(
                     process_noise=0.1,
                     measurement_noise=1.0,
                 )
-            if species_key in trackers:
-                tracker = trackers[species_key]
-                smoothed = tracker.update(event["bearing"])
-                event["smoothed_bearing"] = smoothed
+            smoothed = trackers[species_key].update(event["bearing"])
+            event["smoothed_bearing"] = smoothed
 
-        event["bearing_error"] = 0.0
-        event["distance_error"] = 0.0
+        event["bearing_error"] = None
+        event["distance_error"] = None
 
     return {
         "events": events,
@@ -712,5 +1011,11 @@ def run_pipeline(
             k: {"estimate": v.estimate, "initialized": v.initialized}
             for k, v in trackers.items()
         },
-        "pipeline_params": {"medium": medium, "fs": fs},
+        "pipeline_params": {
+            "medium": medium,
+            "speed_of_sound": get_sound_speed(medium),
+            "fs": fs,
+            "n_channels": n_channels,
+        },
     }
+Executing test suite
