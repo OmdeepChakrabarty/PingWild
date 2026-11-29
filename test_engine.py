@@ -7,14 +7,21 @@ from unittest.mock import patch
 import numpy as np
 import pytest
 import soundfile as sf
+from scipy.signal import resample_poly
 
+import engine
 from engine import (
     AngularKalmanTracker,
     MultiTaxaDetector,
+    _geo_species_filter,
+    _get_shared_acoustic_model,
+    _run_birdnet_predict,
+    _split_birdnet_label,
     check_species,
     estimate_mono_proximity,
     filter_events_by_taxon,
     gcc_phat_3pt,
+    get_sound_speed,
     load_redlist,
     localize_tdoa,
     run_pipeline,
@@ -25,6 +32,15 @@ from engine import (
 
 FS = 16000
 DURATION = 1.0
+
+ROOT = Path(__file__).resolve().parent
+KAKAPO_WAV = ROOT / "kakapo.wav"
+CUSTOM_DIR = ROOT / "data" / "custom_species" / "strigops_habroptilus"
+
+requires_birdnet_audio = pytest.mark.skipif(
+    engine.birdnet is None or not KAKAPO_WAV.exists() or not CUSTOM_DIR.exists(),
+    reason="requires the birdnet package, kakapo.wav, and data/custom_species/strigops_habroptilus/",
+)
 
 
 def make_sine(freq: float, fs: int = FS, duration: float = DURATION) -> np.ndarray:
@@ -327,3 +343,149 @@ class TestUnifiedPipeline:
         )
         assert len(filtered) == 1
         assert filtered[0]["taxon_class"] == "AVES"
+
+
+# ---------------------------------------------------------------------------
+# Label Parsing, Medium Sound Speeds, and Red List CR Match Tests
+# ---------------------------------------------------------------------------
+
+
+class TestLabelParsingAndMedium:
+    """BirdNET label splitting and air/water sound speeds."""
+
+    def test_split_birdnet_label(self):
+        sci, common = _split_birdnet_label("Strigops habroptilus_Kakapo")
+        assert sci == "Strigops habroptilus"
+        assert common == "Kakapo"
+        sci, common = _split_birdnet_label("Nestor notabilis_New Zealand Kaka")
+        assert sci == "Nestor notabilis"
+        assert common == "New Zealand Kaka"
+
+    def test_sound_speeds(self):
+        assert get_sound_speed("air") == 343.0
+        assert get_sound_speed("water") == 1480.0
+
+    def test_kakapo_in_redlist_cr_aves(self):
+        redlist = load_redlist(ROOT / "data")
+        entry = check_species("Strigops habroptilus", redlist)
+        assert entry is not None, "Strigops habroptilus must be in the Red List CSV"
+        assert entry["category"] == "CR"
+        assert entry["taxon_class"] == "AVES"
+        assert entry["is_threatened"] is True
+        entry2 = check_species("strigops_habroptilus", redlist)
+        assert entry2 is not None and entry2["category"] == "CR"
+
+    def test_localize_tdoa_uses_medium_sound_speed(self):
+        sig = make_sine(350.0, FS)
+        x, y = bearing_to_xy(60.0, 28.0)
+        sim = simulate_sensor_array([sig], [(x, y)], fs=FS, medium="water")
+        loc_water = localize_tdoa(sim["sensor_signals"], FS, "MAMMALIA", medium="water")
+        assert loc_water["speed_of_sound"] == 1480.0
+        assert bearing_error(loc_water["bearing"], 60.0) < 1.0
+        assert abs(loc_water["distance"] - 28.0) < 0.5
+        loc_air = localize_tdoa(sim["sensor_signals"], FS, "MAMMALIA", medium="air")
+        assert loc_air["speed_of_sound"] == 343.0
+
+
+# ---------------------------------------------------------------------------
+# Real Kākāpō Recording — BirdNET V3.0 + Few-Shot + IUCN End-to-End Tests
+# ---------------------------------------------------------------------------
+
+
+@requires_birdnet_audio
+class TestRealKakapoAudio:
+    """End-to-end tests on the real kakapo.wav wildlife recording."""
+
+    def test_detect_from_wav_flags_kakapo_cr(self):
+        det = MultiTaxaDetector(data_dir=ROOT / "data")
+        events = det.detect_from_wav(KAKAPO_WAV, confidence_threshold=0.25)
+        assert isinstance(events, list) and len(events) > 0
+        kak = [
+            e
+            for e in events
+            if str(e.get("scientific_name", "")).lower().replace(" ", "_") == "strigops_habroptilus"
+        ]
+        assert kak, (
+            "strigops_habroptilus not detected in kakapo.wav; "
+            f"got {[e.get('scientific_name') for e in events]}"
+        )
+        ev = kak[0]
+        assert ev["iucn_category"] == "CR"
+        assert ev["taxon_class"] == "AVES"
+        assert ev["event_type"] == "endangered_species"
+
+    def test_birdnet_predict_normalization_and_geo_forwarding(self):
+        model = _get_shared_acoustic_model()
+        audio, fs = sf.read(str(KAKAPO_WAV), dtype="float32")
+        mono = audio.mean(axis=1)[: int(3.0 * fs)]
+
+        # Plain prediction normalizes to a list of detection dicts.
+        recs = _run_birdnet_predict(model, mono, fs, confidence_threshold=0.25)
+        assert isinstance(recs, list)
+        for r in recs:
+            assert set(r.keys()) >= {"label", "score", "start_time", "end_time"}
+            assert 0.0 <= float(r["score"]) <= 1.0
+            assert "_" in r["label"]  # "Genus species_Common Name" format
+
+        # lat/lon/week are forwarded to the V3.0 geo model -> custom species list.
+        filt = _geo_species_filter(model, -46.6, 167.8, 20)  # Rakiura / Stewart Island, NZ
+        assert filt, "geo filter should be non-empty for New Zealand"
+        assert "Nestor notabilis_Kea" in filt  # geo labels are lowercase; mapped to model labels
+        recs_geo = _run_birdnet_predict(
+            model, mono, fs, lat=-46.6, lon=167.8, week=20, confidence_threshold=0.25
+        )
+        assert isinstance(recs_geo, list)
+        for r in recs_geo:
+            assert r["label"] in filt
+
+    def test_run_pipeline_4ch_kakapo_cr_and_tdoa(self, tmp_path):
+        """Simulate a 4-channel array from kakapo.wav at a known bearing/distance;
+        run_pipeline must flag the CR species AND localize accurately."""
+        audio, fs = sf.read(str(KAKAPO_WAV), dtype="float32")
+        mono = audio.mean(axis=1)
+        mono16 = resample_poly(mono, FS, fs).astype(np.float32)
+        bearing, dist = 135.0, 25.0
+        x, y = bearing_to_xy(bearing, dist)
+        sim = simulate_sensor_array([mono16], [(x, y)], fs=FS, medium="air")
+        four_ch = np.stack(sim["sensor_signals"], axis=1)
+        wav_4ch = tmp_path / "kakapo_4ch.wav"
+        sf.write(str(wav_4ch), four_ch, FS)
+
+        res = run_pipeline(wav_4ch, data_dir=ROOT / "data", medium="air", confidence_threshold=0.25)
+        assert res["pipeline_params"]["n_channels"] == 4
+        kak = [
+            e
+            for e in res["events"]
+            if str(e.get("scientific_name", "")).lower().replace(" ", "_") == "strigops_habroptilus"
+        ]
+        assert kak, "CR kakapo not detected in simulated 4-channel array recording"
+        ev = kak[0]
+        assert ev["iucn_category"] == "CR"
+        assert ev["taxon_class"] == "AVES"
+        assert ev["event_type"] == "endangered_species"
+        assert ev["localization_method"] == "gcc_phat_tdoa"
+        assert bearing_error(ev["bearing"], bearing) < 1.0
+        assert abs(ev["distance"] - dist) < 0.5
+        assert "smoothed_bearing" in ev
+
+    def test_run_pipeline_stereo_kakapo_routes_to_proximity(self, tmp_path):
+        """A 2-channel (stereo Xeno-canto style) WAV must route to mono/stereo
+        proximity, not TDOA radar."""
+        audio, fs = sf.read(str(KAKAPO_WAV), dtype="float32")  # stereo 44.1 kHz
+        wav2 = tmp_path / "kakapo_stereo.wav"
+        sf.write(str(wav2), audio, fs)
+
+        res = run_pipeline(wav2, data_dir=ROOT / "data", medium="air", confidence_threshold=0.25)
+        assert res["pipeline_params"]["n_channels"] == 2
+        kak = [
+            e
+            for e in res["events"]
+            if str(e.get("scientific_name", "")).lower().replace(" ", "_") == "strigops_habroptilus"
+        ]
+        assert kak, "CR kakapo not detected in stereo kakapo.wav"
+        ev = kak[0]
+        assert ev["iucn_category"] == "CR"
+        assert ev["localization_method"] == "mono_proximity"
+        assert ev["proximity"] in {"Close (< 15 m)", "Mid (15-50 m)", "Far (> 50 m)"}
+        assert ev["bearing"] is None
+        assert ev["distance"] is None

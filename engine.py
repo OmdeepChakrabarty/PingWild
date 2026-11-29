@@ -14,6 +14,13 @@ import urllib.request
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
+# BirdNET 1.x runs inference in producer/worker processes. Its default "spawn"
+# start method re-imports the caller's __main__ script in every child, which
+# crashes under pytest and would re-execute app.py under Streamlit. BirdNET
+# supports opting into "fork" via BIRDNET_START_METHOD, which does not re-import
+# __main__ and is safe here because only the ONNX runtime (no TensorFlow) is used.
+os.environ.setdefault("BIRDNET_START_METHOD", "fork")
+
 import numpy as np
 import soundfile as sf
 from scipy.optimize import least_squares
@@ -123,9 +130,18 @@ def solve_tdoa_least_squares(
     tdovas: np.ndarray,
     sensor_positions: np.ndarray,
     array_center: np.ndarray = ARRAY_CENTER,
-    speed_of_sound: float = 343.0,
+    speed_of_sound: Optional[float] = None,
+    medium: str = "air",
 ) -> Tuple[float, float]:
-    """Solve 2D source coordinates from pairwise TDOAs using Levenberg-Marquardt."""
+    """Solve 2D source coordinates from pairwise TDOAs using Levenberg-Marquardt.
+
+    The propagation speed comes from ``SOUND_SPEEDS`` via the medium
+    ("air" -> 343.0 m/s, "water" -> 1480.0 m/s) unless an explicit
+    ``speed_of_sound`` is given.
+    """
+    if speed_of_sound is None:
+        speed_of_sound = get_sound_speed(medium)
+    speed_of_sound = float(speed_of_sound)
     n_sensors = sensor_positions.shape[0]
     x0 = np.array([float(array_center[0]), float(array_center[1])])
 
@@ -184,6 +200,7 @@ def localize_tdoa(
         active_positions,
         ARRAY_CENTER,
         speed_of_sound=speed,
+        medium=medium,
     )
     # Convert absolute coords to array-center-relative
     dx = est_x - ARRAY_CENTER[0]
@@ -317,25 +334,69 @@ class AngularKalmanTracker:
 # ---------------------------------------------------------------------------
 
 
+_SHARED_ACOUSTIC_MODEL: Any = None
+_GEO_MODEL: Any = None
+
+
+def _get_shared_acoustic_model() -> Any:
+    """Process-wide cached BirdNET V3.0 ONNX acoustic model."""
+    global _SHARED_ACOUSTIC_MODEL
+    if birdnet is None:
+        raise RuntimeError("birdnet package is not installed.")
+    if _SHARED_ACOUSTIC_MODEL is None:
+        _SHARED_ACOUSTIC_MODEL = birdnet.load("acoustic", "3.0", "onnx")
+    return _SHARED_ACOUSTIC_MODEL
+
+
+def _get_geo_model() -> Any:
+    """Process-wide cached BirdNET V3.0 ONNX geo (lat/lon/week) model."""
+    global _GEO_MODEL
+    if birdnet is None:
+        raise RuntimeError("birdnet package is not installed.")
+    if _GEO_MODEL is None:
+        _GEO_MODEL = birdnet.load("geo", "3.0", "onnx")
+    return _GEO_MODEL
+
+
 def _encode_audio_birdnet(model: Any, audio: np.ndarray, fs: int) -> np.ndarray:
-    """Encode audio into an embedding vector across BirdNET V3.0 API variants."""
-    try:
-        encoding = model.encode(audio, fs=fs)
-    except (TypeError, ValueError):
+    """Encode audio into a single embedding vector across BirdNET V3.0 API variants.
+
+    BirdNET 1.x exposes ``encode_arrays((audio, fs))`` for in-memory numpy audio
+    and ``encode(path)`` for files; both return a result object whose
+    ``embeddings`` array has shape (n_inputs, n_segments, emb_dim). We average
+    over segments and return a 1-D float32 vector.
+    """
+    audio = np.asarray(audio, dtype=np.float32)
+    if audio.ndim > 1:
+        audio = audio.mean(axis=1)
+    fs = int(fs)
+
+    encoding: Optional[np.ndarray] = None
+    if hasattr(model, "encode_arrays"):
+        try:
+            result = model.encode_arrays((audio, fs))
+            encoding = np.asarray(result.embeddings, dtype=np.float32)
+        except (TypeError, ValueError, AttributeError):
+            encoding = None
+
+    if encoding is None:
         tmp_path: Optional[str] = None
         try:
             with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tmp:
                 tmp_path = tmp.name
             sf.write(tmp_path, audio, fs)
-            encoding = model.encode(tmp_path)
+            result = model.encode(tmp_path)
+            encoding = np.asarray(result.embeddings, dtype=np.float32)
         finally:
             if tmp_path and os.path.exists(tmp_path):
                 os.remove(tmp_path)
 
     arr = np.asarray(encoding, dtype=np.float32)
-    if arr.ndim > 1:
-        arr = arr.reshape(-1, arr.shape[-1]).mean(axis=0)
-    return arr
+    if arr.ndim == 3:  # (n_inputs, n_segments, emb_dim) -> mean over segments of input 0
+        arr = arr[0].mean(axis=0)
+    elif arr.ndim == 2:  # (n_segments, emb_dim) or (n_inputs, emb_dim)
+        arr = arr.mean(axis=0)
+    return arr.reshape(-1)
 
 
 def _split_birdnet_label(raw_label: str) -> Tuple[str, str]:
@@ -347,39 +408,108 @@ def _split_birdnet_label(raw_label: str) -> Tuple[str, str]:
     return cleaned, cleaned.title()
 
 
+def _record(label: Any, score: Any, start_t: Any, end_t: Any, scientific_name: Any = None) -> Dict[str, Any]:
+    return {
+        "label": str(label or ""),
+        "scientific_name": scientific_name,
+        "score": float(score or 0.0),
+        "start_time": float(start_t or 0.0),
+        "end_time": float(end_t if end_t is not None else (float(start_t or 0.0) + 3.0)),
+    }
+
+
 def _normalize_birdnet_predictions(raw_preds: Any) -> List[Dict[str, Any]]:
-    """Normalize BirdNET predictions across dataframe, object, dict, or tuple outputs."""
+    """Normalize BirdNET predictions across dataframe, structured-array, tensor,
+    dict, tuple, or object outputs into a list of plain detection dicts.
+
+    BirdNET 1.x V3.0 ``predict()``/``predict_arrays()`` return an
+    ``AcousticPredictionResultBase`` exposing ``to_dataframe()`` (columns:
+    input, start_time, end_time, species_name, confidence),
+    ``to_structured_array()`` (same fields as a structured ndarray), and the raw
+    ``species_list`` / ``species_ids`` / ``species_probs`` / ``species_masked``
+    arrays of shape (n_inputs, n_segments, top_k).
+    """
     if raw_preds is None:
         return []
 
     records: List[Dict[str, Any]] = []
 
+    # 1) Result objects with to_dataframe() (AcousticFilePredictionResult, ...)
     if hasattr(raw_preds, "to_dataframe"):
-        df = raw_preds.to_dataframe()
-        for row in df.to_dict(orient="records"):
-            label = str(
-                row.get("species_name")
-                or row.get("label")
-                or row.get("species")
-                or ""
-            )
-            score = float(row.get("confidence", row.get("score", 0.0)))
-            start_t = float(row.get("start_time", row.get("start", 0.0)))
-            end_t = float(row.get("end_time", row.get("end", start_t + 3.0)))
-            records.append(
-                {
-                    "label": label,
-                    "scientific_name": row.get("scientific_name"),
-                    "score": score,
-                    "start_time": start_t,
-                    "end_time": end_t,
-                }
-            )
+        try:
+            df = raw_preds.to_dataframe()
+            for row in df.to_dict(orient="records"):
+                label = row.get("species_name") or row.get("label") or row.get("species") or ""
+                score = row.get("confidence", row.get("score", 0.0))
+                start_t = row.get("start_time", row.get("start", 0.0))
+                end_t = row.get("end_time", row.get("end", None))
+                records.append(_record(label, score, start_t, end_t, row.get("scientific_name")))
+            return records
+        except Exception:
+            pass  # fall through to the other normalizers
+
+    # 2) Structured numpy array (result of to_structured_array())
+    if isinstance(raw_preds, np.ndarray) and raw_preds.dtype.names:
+        names = raw_preds.dtype.names
+        for rec in raw_preds:
+            label = rec["species_name"] if "species_name" in names else (rec[names[0]] if names else "")
+            score = rec["confidence"] if "confidence" in names else (rec[names[-1]] if names else 0.0)
+            start_t = rec["start_time"] if "start_time" in names else 0.0
+            end_t = rec["end_time"] if "end_time" in names else None
+            records.append(_record(label, score, start_t, end_t))
         return records
 
+    # 3) Tensor-style result objects: species_list + species_ids + species_probs
+    if (
+        hasattr(raw_preds, "species_ids")
+        and hasattr(raw_preds, "species_probs")
+        and hasattr(raw_preds, "species_list")
+    ):
+        species_list = np.asarray(raw_preds.species_list)
+        ids = np.asarray(raw_preds.species_ids)
+        probs = np.asarray(raw_preds.species_probs, dtype=np.float64)
+        if ids.ndim == 2:  # (n_segments, top_k) for a single input
+            ids = ids[None, ...]
+            probs = probs[None, ...]
+        masked = (
+            np.asarray(raw_preds.species_masked, dtype=bool)
+            if hasattr(raw_preds, "species_masked")
+            else np.zeros_like(ids, dtype=bool)
+        )
+        if masked.ndim == 2:
+            masked = masked[None, ...]
+        try:
+            seg_dur = float(np.atleast_1d(raw_preds.segment_duration_s)[0])
+        except Exception:
+            seg_dur = 3.0
+        try:
+            hop = float(np.atleast_1d(raw_preds.hop_duration_s)[0])
+        except Exception:
+            hop = seg_dur
+        try:
+            durations = np.asarray(raw_preds.input_durations, dtype=np.float64)
+        except Exception:
+            durations = None
+        for i in range(ids.shape[0]):
+            duration = float(durations[i]) if durations is not None and i < len(durations) else None
+            for j in range(ids.shape[1]):
+                start_t = j * hop
+                end_t = start_t + seg_dur
+                if duration is not None:
+                    end_t = min(end_t, duration)
+                for k in range(ids.shape[2]):
+                    if masked[i, j, k]:
+                        continue
+                    idx = int(ids[i, j, k])
+                    if 0 <= idx < len(species_list):
+                        records.append(_record(species_list[idx], probs[i, j, k], start_t, end_t))
+        return records
+
+    # 4) Plain ndarray without named fields is not interpretable
     if isinstance(raw_preds, np.ndarray):
         return []
 
+    # 5) Iterables of dicts / tuples / objects
     for item in raw_preds:
         if isinstance(item, dict):
             label = str(
@@ -443,6 +573,42 @@ def _normalize_birdnet_predictions(raw_preds: Any) -> List[Dict[str, Any]]:
     return records
 
 
+def _geo_species_filter(
+    model: Any,
+    lat: Optional[float],
+    lon: Optional[float],
+    week: Optional[int],
+) -> Optional[List[str]]:
+    """Forward lat/lon/week to the BirdNET V3.0 geo model and return the
+    acoustic-model labels of species plausible at that location/time.
+
+    BirdNET 1.x acoustic ``predict()`` takes no lat/lon/week arguments; geo
+    filtering is done by the separate geo model, whose species set is passed to
+    the acoustic model as ``custom_species_list``. Labels that the acoustic
+    model does not know are dropped (the acoustic model raises ValueError on
+    unknown custom species). Returns None when no geo filter applies.
+    """
+    if lat is None or lon is None:
+        return None
+    try:
+        geo = _get_geo_model()
+        res = geo.predict(float(lat), float(lon), week=int(week) if week is not None else None)
+        if hasattr(res, "to_set"):
+            names = set(res.to_set())
+        else:
+            names = {str(r.get("species_name", "")) for r in res.to_dataframe().to_dict("records")}
+    except Exception as e:
+        print(f"Geo filter unavailable ({e}); continuing without lat/lon/week filtering.")
+        return None
+    try:
+        model_labels = [str(lbl) for lbl in model.species_list]
+    except Exception:
+        return None
+    lookup = {lbl.lower(): lbl for lbl in model_labels}
+    filtered = [lookup[str(n).lower()] for n in names if str(n).lower() in lookup]
+    return filtered or None
+
+
 def _run_birdnet_predict(
     model: Any,
     audio: np.ndarray,
@@ -450,33 +616,57 @@ def _run_birdnet_predict(
     lat: Optional[float] = None,
     lon: Optional[float] = None,
     week: Optional[int] = None,
+    confidence_threshold: float = 0.5,
 ) -> List[Dict[str, Any]]:
-    """Invoke BirdNET V3.0 prediction with optional geo-filtering and path fallback."""
+    """Invoke BirdNET V3.0 prediction and normalize the result.
+
+    BirdNET 1.x V3.0 exposes two entry points:
+      * ``predict_arrays((audio_ndarray, fs), ...)`` for in-memory audio
+        (preferred here), and
+      * ``predict(file_path, ...)`` for audio files
+        (fallback: the audio is written to a temporary WAV).
+    Both return an ``AcousticPredictionResultBase``; see
+    ``_normalize_birdnet_predictions`` for the accepted shapes. When lat/lon
+    (and optionally week) are given, they are forwarded to the V3.0 geo model
+    to restrict predictions to species plausible at that location.
+    """
     if not hasattr(model, "predict"):
         return []
 
-    geo_kwargs: Dict[str, Any] = {}
-    if lat is not None and lon is not None:
-        geo_kwargs["lat"] = float(lat)
-        geo_kwargs["lon"] = float(lon)
-    if week is not None:
-        geo_kwargs["week"] = int(week)
+    fs = int(fs)
+    audio = np.asarray(audio, dtype=np.float32)
+    if audio.ndim > 1:
+        audio = audio.mean(axis=1)
+
+    custom_species_list = _geo_species_filter(model, lat, lon, week)
+
+    base_kwargs: Dict[str, Any] = {
+        "top_k": 10,
+        "default_confidence_threshold": 0.01,  # low floor; detect() applies its own threshold
+    }
+    if custom_species_list:
+        base_kwargs["custom_species_list"] = custom_species_list
 
     raw_preds: Any = None
-    try:
+
+    # Preferred: in-memory (audio ndarray, fs) arrays API.
+    if hasattr(model, "predict_arrays"):
         try:
-            raw_preds = model.predict(audio, fs=fs, **geo_kwargs)
-        except TypeError:
-            raw_preds = model.predict(audio, fs=fs)
-    except (TypeError, ValueError):
+            raw_preds = model.predict_arrays((audio, fs), **base_kwargs)
+        except (TypeError, ValueError) as e:
+            print(f"predict_arrays failed ({e}); falling back to file-path predict().")
+            raw_preds = None
+
+    # Fallback: file-path API via a temporary WAV.
+    if raw_preds is None:
         tmp_path: Optional[str] = None
         try:
             with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tmp:
                 tmp_path = tmp.name
             sf.write(tmp_path, audio, fs)
             try:
-                raw_preds = model.predict(tmp_path, **geo_kwargs)
-            except TypeError:
+                raw_preds = model.predict(tmp_path, **base_kwargs)
+            except (TypeError, ValueError):
                 raw_preds = model.predict(tmp_path)
         finally:
             if tmp_path and os.path.exists(tmp_path):
@@ -502,9 +692,7 @@ def load_custom_embeddings(custom_dir: Path = Path("data/custom_species")) -> Di
                 audio, fs = sf.read(str(wav_file), dtype="float32")
                 if audio.ndim > 1:
                     audio = audio.mean(axis=1)
-                if not hasattr(load_custom_embeddings, "_model"):
-                    load_custom_embeddings._model = birdnet.load("acoustic", "3.0", "onnx")
-                encoding = _encode_audio_birdnet(load_custom_embeddings._model, audio, fs)
+                encoding = _encode_audio_birdnet(_get_shared_acoustic_model(), audio, fs)
                 species_embeddings.append(encoding.astype(np.float32))
             except Exception as e:
                 print(f"Warning: could not embed {wav_file}: {e}")
@@ -530,20 +718,18 @@ def match_custom_species(
 ) -> Optional[Dict[str, Any]]:
     if not custom_embeddings or birdnet is None:
         return None
-    if not hasattr(match_custom_species, "_model"):
-        match_custom_species._model = birdnet.load("acoustic", "3.0", "onnx")
     if audio.ndim > 1:
         audio = audio.mean(axis=1)
-    encoding = _encode_audio_birdnet(match_custom_species._model, audio, fs)
+    encoding = _encode_audio_birdnet(_get_shared_acoustic_model(), audio, fs)
     norm_enc = np.linalg.norm(encoding)
     if norm_enc > 0:
-        encoding = encoding / norm_enc
+        encoding = encoding / norm_enc  # unit vector
     best_match: Optional[Tuple[str, float]] = None
     for species_name, data in custom_embeddings.items():
-        emb = data["embedding"]
+        emb = np.asarray(data["embedding"], dtype=np.float32)
         emb_norm = np.linalg.norm(emb)
         if emb_norm > 0:
-            cos_sim = float(np.dot(encoding, emb) / (norm_enc * emb_norm))
+            cos_sim = float(np.dot(encoding, emb / emb_norm))  # both sides unit-norm
         else:
             cos_sim = 0.0
         if cos_sim >= threshold:
@@ -624,6 +810,7 @@ class MultiTaxaDetector:
                 lat=lat,
                 lon=lon,
                 week=week,
+                confidence_threshold=confidence_threshold,
             )
         except Exception as e:
             print(f"BirdNET prediction error: {e}")
@@ -706,33 +893,43 @@ class MultiTaxaDetector:
 
         custom_emb = self._get_custom_embeddings()
         if custom_emb:
-            chunk_duration = 1.0
-            chunk_size = int(fs * chunk_duration)
-            for start in range(0, max(1, len(audio) - chunk_size + 1), chunk_size):
-                chunk = audio[start : start + chunk_size]
-                if len(chunk) < chunk_size // 2:
+            # Match the whole recording plus non-overlapping 3 s segments (the
+            # BirdNET V3.0 segment size); keep the best match per species.
+            chunk_size = int(3.0 * fs)
+            candidates: List[Tuple[int, int]] = [(0, len(audio))]
+            if len(audio) > chunk_size:
+                for start in range(0, len(audio) - chunk_size + 1, chunk_size):
+                    candidates.append((start, start + chunk_size))
+                tail_start = len(audio) - (len(audio) % chunk_size) if len(audio) % chunk_size else len(audio) - chunk_size
+                if tail_start < len(audio) - chunk_size // 2 and tail_start > 0 and (tail_start, len(audio)) not in candidates:
+                    candidates.append((tail_start, len(audio)))
+            best_matches: Dict[str, Dict[str, Any]] = {}
+            for s, e in candidates:
+                if e - s < int(0.25 * fs):
                     continue
-                custom_match = match_custom_species(chunk, fs, custom_emb)
+                custom_match = match_custom_species(audio[s:e], fs, custom_emb)
                 if custom_match is not None:
-                    sci_name = custom_match["scientific_name"]
-                    red_entry = check_species(sci_name, redlist)
-                    if red_entry:
-                        custom_match["iucn_category"] = red_entry["category"]
-                        custom_match["is_threatened"] = red_entry["is_threatened"]
-                    else:
-                        custom_match["iucn_category"] = "DD"
-                        custom_match["is_threatened"] = False
-                    custom_match["start_time"] = round(start / fs, 4)
-                    custom_match["end_time"] = round(min(len(audio), start + chunk_size) / fs, 4)
-                    custom_match["common_name"] = (
-                        red_entry["scientific_name"].replace("_", " ").title()
-                        if red_entry
-                        else custom_match["common_name"]
-                    )
-                    custom_match["scientific_name"] = sci_name
-                    custom_match["taxon_class"] = red_entry["taxon_class"] if red_entry else "AVES"
-                    custom_match["event_type"] = "endangered_species"
-                    events.append(custom_match)
+                    key = str(custom_match["scientific_name"])
+                    if key not in best_matches or custom_match["confidence"] > best_matches[key]["confidence"]:
+                        m = dict(custom_match)
+                        m["start_time"] = round(s / fs, 4)
+                        m["end_time"] = round(e / fs, 4)
+                        best_matches[key] = m
+            for sci_name, custom_match in best_matches.items():
+                red_entry = check_species(sci_name, redlist)
+                if red_entry:
+                    custom_match["iucn_category"] = red_entry["category"]
+                    custom_match["is_threatened"] = red_entry["is_threatened"]
+                    custom_match["taxon_class"] = red_entry["taxon_class"]
+                    custom_match["common_name"] = red_entry["scientific_name"].replace("_", " ").title()
+                else:
+                    custom_match["iucn_category"] = "DD"
+                    custom_match["is_threatened"] = False
+                    custom_match["taxon_class"] = "AVES"
+                custom_match["scientific_name"] = sci_name
+                custom_match["event_type"] = "endangered_species"
+                custom_match["sliced_audio"] = None
+                events.append(custom_match)
 
         return events
 
@@ -931,6 +1128,7 @@ def filter_events_by_taxon(
 def run_pipeline(
     wav_path: Path,
     data_dir: Path = Path("data"),
+    custom_species_dir: Optional[Path] = None,
     medium: str = "air",
     lat: Optional[float] = None,
     lon: Optional[float] = None,
@@ -939,11 +1137,22 @@ def run_pipeline(
     taxon_filters: Optional[Dict[str, bool]] = None,
 ) -> Dict[str, Any]:
     """Unified pipeline: auto-detects 1-channel vs multi-channel WAV input,
-    runs multi-taxa + threat detection, localizes each slice independently
-    with its taxon bandpass filter and medium sound speed, updates the Kalman
-    tracker, and returns structured results.
+    runs multi-taxa + threat detection, localizes each detection, updates the
+    Kalman tracker, and returns structured results.
+
+    Channel routing is based on the actual channel count of the recording
+    (``raw_audio.ndim`` / ``raw_audio.shape[1]``):
+      * 1-2 channels (mono/stereo field recordings, e.g. Xeno-canto WAVs)
+        -> ``estimate_mono_proximity()`` (DRR + spectral roll-off)
+      * 3-4+ channels (sensor-array recordings)
+        -> ``localize_tdoa()`` GCC-PHAT TDOA on the full channel arrays
+           (full-length signals give GCC-PHAT maximum lag resolution), with
+           the taxon bandpass filter and medium sound speed, plus the
+           angular Kalman tracker.
     """
-    detector = MultiTaxaDetector(data_dir=data_dir)
+    if custom_species_dir is None:
+        custom_species_dir = Path(data_dir) / "custom_species"
+    detector = MultiTaxaDetector(data_dir=data_dir, custom_species_dir=custom_species_dir)
     raw_audio, fs = sf.read(str(wav_path), dtype="float32")
 
     if raw_audio.ndim == 1:
@@ -951,7 +1160,7 @@ def run_pipeline(
         channel_arrays = [raw_audio]
         mono_audio = raw_audio
     else:
-        n_channels = raw_audio.shape[1]
+        n_channels = int(raw_audio.shape[1])
         channel_arrays = [raw_audio[:, c] for c in range(n_channels)]
         mono_audio = raw_audio.mean(axis=1)
 
@@ -966,6 +1175,9 @@ def run_pipeline(
     events = filter_events_by_taxon(events, taxon_filters)
     trackers: Dict[str, AngularKalmanTracker] = {}
 
+    # 1-2 channel field recordings -> mono/stereo proximity; 3+ -> array TDOA
+    use_tdoa = n_channels >= 3
+
     for event in events:
         taxon_class = event["taxon_class"]
         win_start = max(0, int(event["start_time"] * fs) - int(0.05 * fs))
@@ -975,7 +1187,7 @@ def run_pipeline(
             win_end = len(mono_audio)
         slice_audio = mono_audio[win_start:win_end]
 
-        if n_channels < 2:
+        if not use_tdoa:
             prox = estimate_mono_proximity(slice_audio, fs, taxon_class)
             event["proximity"] = prox["proximity"]
             event["drr_db"] = prox["drr_db"]
@@ -984,10 +1196,8 @@ def run_pipeline(
             event["bearing"] = None
             event["distance"] = None
         else:
-            slice_channels = [
-                ch[win_start:win_end] for ch in channel_arrays[: len(SENSOR_POSITIONS)]
-            ]
-            loc = localize_tdoa(slice_channels, fs, taxon_class, medium=medium)
+            array_channels = channel_arrays[: len(SENSOR_POSITIONS)]
+            loc = localize_tdoa(array_channels, float(fs), taxon_class, medium=medium)
             event["est_x"] = loc["est_x"]
             event["est_y"] = loc["est_y"]
             event["bearing"] = loc["bearing"]
@@ -1018,4 +1228,3 @@ def run_pipeline(
             "n_channels": n_channels,
         },
     }
-Executing test suite

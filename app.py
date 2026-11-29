@@ -124,7 +124,7 @@ conf_threshold = st.sidebar.slider(
     "Detection confidence threshold",
     min_value=0.10,
     max_value=0.95,
-    value=0.50,
+    value=0.25,  # low default so real field calls are not dropped
     step=0.05,
 )
 
@@ -470,7 +470,7 @@ if mode == "Virtual 4-Sensor Conservation Radar":
 
 else:
     uploaded_file = st.file_uploader(
-        "Upload a mono (1-channel) or multi-channel array WAV recording",
+        "Upload a WAV recording (1-2 channels = mono/stereo field recording, 3-4 channels = sensor array)",
         type=["wav"],
     )
 
@@ -525,25 +525,18 @@ else:
                         "No species or threat detections matched your confidence threshold "
                         "and active taxon filters."
                     )
-                elif n_channels >= 2:
+                elif n_channels >= 3:
+                    # 3-4+ channel array recording -> Plotly polar conservation radar
                     species_radar_events: List[Dict[str, Any]] = []
                     threat_radar_events: List[Dict[str, Any]] = []
                     table_rows: List[Dict[str, Any]] = []
 
+                    array_channels = channel_arrays[: len(SENSOR_POSITIONS)]
                     for ev in events:
                         taxon_class = ev["taxon_class"]
-                        win_start = max(0, int(ev["start_time"] * fs) - int(0.05 * fs))
-                        win_end = min(len(mono_audio), int(ev["end_time"] * fs) + int(0.05 * fs))
-                        if win_end <= win_start:
-                            win_start = 0
-                            win_end = len(mono_audio)
 
-                        slice_channels = [
-                            ch[win_start:win_end]
-                            for ch in channel_arrays[: len(SENSOR_POSITIONS)]
-                        ]
                         loc = localize_tdoa(
-                            slice_channels,
+                            array_channels,
                             float(fs),
                             taxon_class,
                             medium=medium_key,
@@ -596,8 +589,9 @@ else:
                     st.dataframe(pd.DataFrame(table_rows), use_container_width=True)
                 else:
                     st.info(
-                        "Mono (1-channel) WAV detected: estimating range via Direct-to-Reverberant "
-                        "Ratio (DRR) and spectral roll-off. Upload a 4-channel array WAV for 2D radar bearings."
+                        f"{n_channels}-channel (mono/stereo) WAV detected: estimating range via "
+                        "Direct-to-Reverberant Ratio (DRR) and spectral roll-off. "
+                        "Upload a 3-4 channel array WAV for 2D radar bearings."
                     )
                     mono_rows: List[Dict[str, Any]] = []
                     for ev in events:
@@ -624,7 +618,7 @@ else:
                                 "Roll-off (Hz)": round(prox["rolloff_freq"], 1),
                             }
                         )
-                    st.subheader("Mono Detection & Proximity Table")
+                    st.subheader("Mono/Stereo Detection & Proximity Table")
                     st.dataframe(pd.DataFrame(mono_rows), use_container_width=True)
     elif uploaded_file is None:
         st.info("Upload a WAV file above and click 'Run Detection' in the sidebar.")
