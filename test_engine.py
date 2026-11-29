@@ -2,6 +2,7 @@
 
 import math
 from pathlib import Path
+from unittest.mock import patch
 
 import numpy as np
 import pytest
@@ -9,11 +10,14 @@ import soundfile as sf
 
 from engine import (
     AngularKalmanTracker,
+    MultiTaxaDetector,
     check_species,
     estimate_mono_proximity,
+    filter_events_by_taxon,
     gcc_phat_3pt,
     load_redlist,
     localize_tdoa,
+    run_pipeline,
     simulate_sensor_array,
     SENSOR_POSITIONS,
     ARRAY_CENTER,
@@ -52,12 +56,13 @@ def simulate_and_localize(
     distance: float,
     taxon_class: str,
     fs: int = FS,
+    medium: str = "air",
 ) -> dict:
     x, y = bearing_to_xy(bearing_deg, distance)
     sig = make_sine(freq, fs)
-    sim = simulate_sensor_array([sig], [(x, y)], fs=fs, sigma2_awgn=0.0, medium="air")
+    sim = simulate_sensor_array([sig], [(x, y)], fs=fs, sigma2_awgn=0.0, medium=medium)
     channels = sim["sensor_signals"]
-    result = localize_tdoa(channels, fs, taxon_class)
+    result = localize_tdoa(channels, fs, taxon_class, medium=medium)
     result["true_bearing"] = true_bearing(x, y)
     result["true_distance"] = true_distance(x, y)
     result["true_x"] = x
@@ -112,6 +117,20 @@ class TestTDOALocalization:
             f"bearing={bearing}, dist={distance}, class={taxon_class}"
         )
 
+    def test_marine_medium_localization(self):
+        """Assert underwater sound speed (1480 m/s) localizes accurately."""
+        result = simulate_and_localize(
+            freq=350.0,
+            bearing_deg=60.0,
+            distance=28.0,
+            taxon_class="MAMMALIA",
+            medium="water",
+        )
+        b_err = bearing_error(result["bearing"], result["true_bearing"])
+        d_err = abs(result["distance"] - result["true_distance"])
+        assert b_err < 1.0
+        assert d_err < 0.5
+
 
 # ---------------------------------------------------------------------------
 # Kalman Tracker Tests
@@ -119,7 +138,7 @@ class TestTDOALocalization:
 
 
 class TestAngularKalmanTracker:
-    """Test wrap-around smoothing across 358 -> 2 degrees."""
+    """Test wrap-around smoothing across 358 -> 2 degrees and steady-state gain."""
 
     def test_wraparound_358_to_2(self):
         tracker = AngularKalmanTracker(process_noise=0.1, measurement_noise=1.0)
@@ -138,6 +157,15 @@ class TestAngularKalmanTracker:
         seq = [10.0, 12.0, 14.0, 16.0]
         estimates = [tracker.update(m) for m in seq]
         assert 10.0 < estimates[-1] < 20.0
+
+    def test_process_noise_prevents_gain_collapse(self):
+        tracker = AngularKalmanTracker(process_noise=0.1, measurement_noise=1.0)
+        for _ in range(50):
+            tracker.update(45.0)
+        # Moving target shifts to 90 degrees; tracker must adapt rather than freeze
+        for _ in range(25):
+            est = tracker.update(90.0)
+        assert abs(est - 90.0) < 2.0
 
     def test_reset(self):
         tracker = AngularKalmanTracker()
@@ -237,3 +265,65 @@ class TestGCCPHAT:
         assert abs(tau - expected_tau) < 0.001, (
             f"Expected tau~{expected_tau:.6f}s, got {tau:.6f}s"
         )
+
+
+# ---------------------------------------------------------------------------
+# Unified Pipeline Channel Detection & Taxon Filter Tests
+# ---------------------------------------------------------------------------
+
+
+class TestUnifiedPipeline:
+    """Verify run_pipeline handles 1-channel vs 4-channel WAV files accurately."""
+
+    def test_pipeline_distinguishes_mono_and_4ch(self, tmp_path):
+        x, y = bearing_to_xy(45.0, 20.0)
+        sig = make_sine(3200.0, FS, duration=1.0)
+        sim = simulate_sensor_array([sig], [(x, y)], fs=FS, medium="air")
+        four_ch = np.stack(sim["sensor_signals"], axis=1)
+
+        wav_4ch = tmp_path / "array_4ch.wav"
+        wav_mono = tmp_path / "mono_1ch.wav"
+        sf.write(str(wav_4ch), four_ch, FS)
+        sf.write(str(wav_mono), sig, FS)
+
+        mock_event = [
+            {
+                "common_name": "American Robin",
+                "scientific_name": "turdus_migratorius",
+                "taxon_class": "AVES",
+                "iucn_category": "DD",
+                "event_type": "endangered_species",
+                "confidence": 0.92,
+                "start_time": 0.1,
+                "end_time": 0.9,
+                "sliced_audio": None,
+            }
+        ]
+
+        with patch.object(MultiTaxaDetector, "detect", return_value=[dict(mock_event[0])]):
+            res_4ch = run_pipeline(wav_4ch, data_dir=tmp_path, medium="air")
+            assert res_4ch["pipeline_params"]["n_channels"] == 4
+            ev_4ch = res_4ch["events"][0]
+            assert ev_4ch["localization_method"] == "gcc_phat_tdoa"
+            assert bearing_error(ev_4ch["bearing"], 45.0) < 1.0
+            assert abs(ev_4ch["distance"] - 20.0) < 0.5
+
+        with patch.object(MultiTaxaDetector, "detect", return_value=[dict(mock_event[0])]):
+            res_mono = run_pipeline(wav_mono, data_dir=tmp_path, medium="air")
+            assert res_mono["pipeline_params"]["n_channels"] == 1
+            ev_mono = res_mono["events"][0]
+            assert ev_mono["localization_method"] == "mono_proximity"
+            assert "proximity" in ev_mono
+
+    def test_filter_events_by_taxon(self):
+        events = [
+            {"taxon_class": "AVES", "event_type": "endangered_species"},
+            {"taxon_class": "MAMMALIA", "event_type": "endangered_species"},
+            {"taxon_class": "THREAT", "event_type": "threat"},
+        ]
+        filtered = filter_events_by_taxon(
+            events,
+            {"Aves": True, "Mammalia": False, "Threats": False},
+        )
+        assert len(filtered) == 1
+        assert filtered[0]["taxon_class"] == "AVES"
