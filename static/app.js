@@ -1,6 +1,6 @@
 'use strict';
 const $=id=>document.getElementById(id);
-const state={mode:'simulate',result:null,hitItems:[],maxRange:60};
+const state={mode:'upload',result:null,hitItems:[],maxRange:60};
 const IUCN_COLORS={CR:'#991B1B',EN:'#EF4444',VU:'#F97316',NT:'#FFE600',DD:'#9CA3AF','-':'#FFFFFF'};
 const canvas=$('radar'),ctx=canvas.getContext('2d'),tip=$('radar-tooltip');
 const num=(v,d=1)=>Number.isFinite(Number(v))?Number(v).toFixed(d):'—';
@@ -10,33 +10,21 @@ function setError(text){$('form-error').textContent=text||''}
 function modeValue(){return document.querySelector('input[name="medium"]:checked').value}
 function filters(){return Object.fromEntries([...document.querySelectorAll('[data-taxon]')].map(x=>[x.dataset.taxon,x.checked]))}
 function updateOutputs(){
- $('target-bearing-out').textContent=$('target-bearing').value+'°';$('target-distance-out').textContent=$('target-distance').value+' m';
- $('threat-bearing-out').textContent=$('threat-bearing').value+'°';$('threat-distance-out').textContent=$('threat-distance').value+' m';
- $('noise-level-out').textContent=Number($('noise-level').value).toFixed(2);$('confidence-out').textContent=Math.round($('confidence').value*100)+'%';$('week-out').textContent=$('week').value;
+ $('confidence-out').textContent=Math.round($('confidence').value*100)+'%';
+ $('week-out').textContent=$('week').value;
 }
 document.querySelectorAll('input,select').forEach(el=>el.addEventListener('input',updateOutputs));updateOutputs();
-document.querySelectorAll('.mode-btn').forEach(btn=>btn.addEventListener('click',()=>{
- state.mode=btn.dataset.mode;document.querySelectorAll('.mode-btn').forEach(b=>{b.classList.toggle('active',b===btn);b.setAttribute('aria-selected',b===btn)});
- $('sim-settings').hidden=state.mode!=='simulate';$('upload-settings').hidden=state.mode!=='upload';$('mode-badge').textContent=state.mode==='simulate'?'SIMULATION':'UPLOAD';$('run-btn').innerHTML=state.mode==='simulate'?'<span>▶</span> RUN DETECTION':'<span>▲</span> ANALYZE WAV';setError('');
-}));
-$('inject-threat').addEventListener('change',e=>$('threat-settings').hidden=!e.target.checked);
 $('use-gps').addEventListener('change',e=>{if(!e.target.checked)$('use-week').checked=false});
 $('use-week').addEventListener('change',e=>$('week').disabled=!e.target.checked);
 $('audio-file').addEventListener('change',e=>{const f=e.target.files[0];$('audio-preview').hidden=!f;if(f){$('file-name').textContent=f.name;$('audio-player').src=URL.createObjectURL(f)}});
 $('reset-btn').addEventListener('click',async()=>{try{const r=await fetch('/api/reset-tracker',{method:'POST'});if(!r.ok)throw new Error();toast('Kalman tracker reset') }catch(e){toast('Tracker reset failed')}});
 async function api(url,options){const r=await fetch(url,options);let data;try{data=await r.json()}catch(_){data={}}if(!r.ok)throw new Error(data.detail||data.message||`Request failed (${r.status})`);return data}
 $('run-btn').addEventListener('click',async()=>{
- setError('');const file=$('audio-file').files[0];if(state.mode==='upload'&&!file){setError('Choose a WAV recording before running detection.');return}
+ setError('');const file=$('audio-file').files[0];if(!file){setError('Choose a WAV recording before running detection.');return}
  $('loading').hidden=false;$('run-btn').disabled=true;
  try{
-  let data;
-  if(state.mode==='simulate'){
-   const body={medium:modeValue(),taxon_filters:filters(),target_bearing:+$('target-bearing').value,target_distance:+$('target-distance').value,inject_threat:$('inject-threat').checked,threat_bearing:+$('threat-bearing').value,threat_distance:+$('threat-distance').value,noise_level:+$('noise-level').value,call_type:$('call-type').value};
-   data=await api('/api/simulate',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
-  }else{
-   const fd=new FormData();fd.append('file',file);fd.append('medium',modeValue());fd.append('use_gps',$('use-gps').checked);fd.append('lat',$('lat').value);fd.append('lon',$('lon').value);fd.append('use_week',$('use-week').checked);fd.append('week',$('week').value);fd.append('confidence_threshold',$('confidence').value);fd.append('taxon_filters',JSON.stringify(filters()));
-   data=await api('/api/upload',{method:'POST',body:fd});
-  }
+  const fd=new FormData();fd.append('file',file);fd.append('medium',modeValue());fd.append('use_gps',$('use-gps').checked);fd.append('lat',$('lat').value);fd.append('lon',$('lon').value);fd.append('use_week',$('use-week').checked);fd.append('week',$('week').value);fd.append('confidence_threshold',$('confidence').value);fd.append('taxon_filters',JSON.stringify(filters()));
+  const data=await api('/api/upload',{method:'POST',body:fd});
   state.result=data;renderResult(data);toast(data.message||'Detection complete');
  }catch(e){setError(e.message||'Detection failed. Check the API and try again.');toast('Detection failed')}
  finally{$('loading').hidden=true;$('run-btn').disabled=false}
