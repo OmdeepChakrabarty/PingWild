@@ -2,8 +2,8 @@ birdnet
 pyroomacoustics
 scipy
 numpy
-pandas
 soundfile
-streamlit
-plotly
 pytest
+fastapi
+uvicorn
+python-multipart

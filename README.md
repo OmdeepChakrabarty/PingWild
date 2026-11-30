@@ -1,6 +1,6 @@
 # Multi-Taxa Acoustic Endangered Species Detector & Conservation Radar
 
-A production-clean, 5-file system for detecting endangered species and anthropogenic threats from acoustic recordings, with TDOA-based localization on a virtual 4-sensor array.
+A production-clean FastAPI + zero-build web application for detecting endangered species and anthropogenic threats from acoustic recordings, with TDOA-based localization on a virtual 4-sensor array.
 
 ## Files
 
@@ -8,7 +8,10 @@ A production-clean, 5-file system for detecting endangered species and anthropog
 |------|---------|
 | `requirements.txt` | Python dependencies |
 | `engine.py` | All backend logic: Red List lookup, BirdNET classifier, few-shot matcher, GCC-PHAT TDOA localizer, Kalman tracker, array simulator, unified pipeline |
-| `app.py` | Streamlit + Plotly interactive radar UI |
+| `app.py` | FastAPI JSON/multipart API and static-file server |
+| `static/index.html` | Neobrutalist semantic application shell |
+| `static/styles.css` | Responsive Neobrutalism visual system |
+| `static/app.js` | Mode handling, tables, API integration, and canvas radar |
 | `test_engine.py` | Offline pytest verification suite |
 | `README.md` | This file |
 
@@ -33,10 +36,10 @@ Tests cover:
 ## Run the App
 
 ```bash
-streamlit run app.py
+uvicorn app:app --reload
 ```
 
-Open the URL shown in the terminal (default: http://localhost:8501).
+Open the URL shown in the terminal (default: http://localhost:8000).
 
 ### Sidebar Controls
 - **Mode**: Virtual 4-Sensor Conservation Radar or Upload WAV Recording
@@ -82,7 +85,7 @@ WAV input ──► MultiTaxaDetector (BirdNET V3.0 ONNX + few-shot)
     AngularKalmanTracker (0°/360° wrap-around)
            │
            ▼
-    Plotly polar radar + detection table
+    HTML canvas polar radar + detection table
 ```
 
 ## Notes

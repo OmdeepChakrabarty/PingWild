@@ -1,0 +1,66 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#f5f0e6">
+  <title>PingWild — Conservation Radar</title>
+  <link rel="stylesheet" href="/static/styles.css">
+</head>
+<body>
+  <header class="topbar">
+    <a class="brand" href="/" aria-label="PingWild home"><span class="brand-mark">PW</span><span><strong>PINGWILD</strong><small>CONSERVATION RADAR</small></span></a>
+    <div class="top-actions"><span class="status-dot" id="api-status"><i></i> API READY</span><button class="btn btn-ghost" id="reset-btn" type="button">↻ RESET TRACKER</button></div>
+  </header>
+  <main>
+    <section class="hero"><div><p class="eyebrow">ACOUSTIC ECOLOGY / LIVE INTELLIGENCE</p><h1>HEAR THE WILD.<br><span>SEE THE THREAT.</span></h1></div><p class="hero-copy">Multi-taxa acoustic detection and real-time conservation radar for endangered species, marine life, and anthropogenic threats.</p></section>
+    <div class="mode-switch" role="tablist" aria-label="Detection mode">
+      <button class="mode-btn active" data-mode="simulate" role="tab" aria-selected="true"><span>01</span> VIRTUAL 4-SENSOR CONSERVATION RADAR</button>
+      <button class="mode-btn" data-mode="upload" role="tab" aria-selected="false"><span>02</span> UPLOAD WAV RECORDING</button>
+    </div>
+    <div class="workspace">
+      <aside class="controls" aria-label="Detection settings">
+        <div class="panel-heading"><span>CONTROL DECK</span><b id="mode-badge">SIMULATION</b></div>
+        <div class="field-group"><label>ACOUSTIC MEDIUM</label><div class="segmented">
+          <label><input type="radio" name="medium" value="air" checked><span>AIR <small>343 m/s</small></span></label>
+          <label><input type="radio" name="medium" value="water"><span>WATER <small>1480 m/s</small></span></label>
+        </div></div>
+        <section id="sim-settings">
+          <div class="field-group"><label for="call-type">SYNTHETIC CALL</label><select id="call-type"><option>Mammal (350 Hz)</option><option selected>Bird/Frog (3.2 kHz)</option><option>Insect (7.5 kHz)</option></select></div>
+          <div class="field-group"><div class="label-row"><label for="target-bearing">TARGET BEARING</label><output id="target-bearing-out">45°</output></div><input id="target-bearing" type="range" min="0" max="360" value="45"></div>
+          <div class="field-group"><div class="label-row"><label for="target-distance">TARGET DISTANCE</label><output id="target-distance-out">25 m</output></div><input id="target-distance" type="range" min="5" max="100" value="25"></div>
+          <div class="toggle-row"><div><strong>INJECT THREAT</strong><small>Chainsaw / gunshot burst</small></div><label class="switch"><input id="inject-threat" type="checkbox"><span></span></label></div>
+          <div id="threat-settings" class="sub-fields" hidden>
+            <div class="field-group"><div class="label-row"><label for="threat-bearing">THREAT BEARING</label><output id="threat-bearing-out">200°</output></div><input id="threat-bearing" type="range" min="0" max="360" value="200"></div>
+            <div class="field-group"><div class="label-row"><label for="threat-distance">THREAT DISTANCE</label><output id="threat-distance-out">40 m</output></div><input id="threat-distance" type="range" min="5" max="100" value="40"></div>
+          </div>
+          <div class="field-group"><div class="label-row"><label for="noise-level">AWGN NOISE</label><output id="noise-level-out">0.00</output></div><input id="noise-level" type="range" min="0" max="0.1" step="0.01" value="0"></div>
+        </section>
+        <section id="upload-settings" hidden>
+          <div class="field-group"><label for="audio-file">WAV RECORDING</label><input id="audio-file" type="file" accept=".wav,audio/wav"></div>
+          <div id="audio-preview" class="audio-preview" hidden><strong id="file-name"></strong><audio id="audio-player" controls></audio></div>
+        </section>
+        <div class="field-group"><div class="label-row"><label for="confidence">DETECTION CONFIDENCE THRESHOLD</label><output id="confidence-out">25%</output></div><input id="confidence" type="range" min="0.1" max="0.95" step="0.05" value="0.25"></div>
+        <div class="field-group"><label>TAXON FILTERS</label><div class="filter-grid" id="taxon-filters">
+          <label><input type="checkbox" data-taxon="Aves" checked><span>AVES</span></label><label><input type="checkbox" data-taxon="Mammalia" checked><span>MAMMALIA</span></label><label><input type="checkbox" data-taxon="Amphibia" checked><span>AMPHIBIA</span></label><label><input type="checkbox" data-taxon="Insecta" checked><span>INSECTA</span></label><label><input type="checkbox" data-taxon="Reptilia" checked><span>REPTILIA</span></label><label><input type="checkbox" data-taxon="Fish" checked><span>FISH</span></label><label><input type="checkbox" data-taxon="Threats" checked><span>THREATS</span></label>
+        </div></div>
+        <details class="advanced"><summary>GEO & SEASONAL FILTERS</summary>
+          <label class="check"><input id="use-gps" type="checkbox"> USE GPS GEO-FILTER</label>
+          <div class="two-col"><div class="field-group"><label for="lat">LATITUDE</label><input id="lat" type="number" value="0" step="0.000001"></div><div class="field-group"><label for="lon">LONGITUDE</label><input id="lon" type="number" value="0" step="0.000001"></div></div>
+          <label class="check"><input id="use-week" type="checkbox"> FILTER BY WEEK</label>
+          <div class="field-group"><div class="label-row"><label for="week">WEEK OF YEAR</label><output id="week-out">20</output></div><input id="week" type="range" min="1" max="52" value="20" disabled></div>
+        </details>
+        <button class="btn btn-primary btn-run" id="run-btn" type="button"><span>▶</span> RUN DETECTION</button><p class="form-error" id="form-error" role="alert"></p>
+      </aside>
+      <div class="results">
+        <section class="radar-panel"><div class="panel-heading"><span>POLAR LOCALIZATION</span><b>0° N / CLOCKWISE</b></div><div class="radar-wrap"><canvas id="radar" width="760" height="760" aria-label="Interactive polar conservation radar"></canvas><div class="radar-tooltip" id="radar-tooltip" hidden></div></div><div class="legend"><span><i class="diamond"></i> TRUE TARGET</span><span><i class="circle"></i> SPECIES / IUCN</span><span><i class="cross">✕</i> THREAT</span><span><i class="sensor"></i> SENSOR</span></div></section>
+        <section class="metrics" aria-label="Localization metrics"><article><span>TRUE BEARING</span><strong id="m-true-bearing">—</strong></article><article><span>EST. BEARING</span><strong id="m-est-bearing">—</strong></article><article><span>BEARING ERROR</span><strong id="m-bearing-error">—</strong></article><article><span>TRUE DISTANCE</span><strong id="m-true-distance">—</strong></article><article><span>EST. DISTANCE</span><strong id="m-est-distance">—</strong></article><article><span>DISTANCE ERROR</span><strong id="m-distance-error">—</strong></article><article><span>KALMAN BEARING</span><strong id="m-smoothed">—</strong></article><article><span>SOUND SPEED</span><strong id="m-sound-speed">—</strong></article></section>
+        <section class="data-panel"><div class="panel-heading"><span id="table-title">DETECTION LOG</span><b id="recording-info" hidden></b><b id="event-count">0 EVENTS</b></div><div class="table-wrap"><table><thead id="detection-head"></thead><tbody id="detection-body"><tr><td class="empty">Run a detection to populate the event log.</td></tr></tbody></table></div></section>
+        <section class="proximity-panel" id="proximity-panel" hidden><div class="panel-heading"><span>MONO PROXIMITY</span><b>DRR + SPECTRAL ROLLOFF</b></div><div class="proximity-content"><strong id="p-proximity">—</strong><div><span>DRR <b id="p-drr">—</b></span><span>ROLL-OFF <b id="p-rolloff">—</b></span></div></div></section>
+      </div>
+    </div>
+  </main>
+  <div class="loading-overlay" id="loading" hidden><div class="loader"></div><strong>LISTENING…</strong><span>Running detection & localization</span></div><div class="toast" id="toast" role="status" hidden></div>
+  <script src="/static/app.js" defer></script>
+</body>
+</html>
