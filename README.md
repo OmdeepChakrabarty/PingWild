@@ -1,3 +1,5 @@
+<img width="480" height="270" alt="readme (1)" src="https://github.com/user-attachments/assets/ea67c30b-b93b-4942-9261-8c659e9620e4" />
+
 # Multi-Taxa Acoustic Endangered Species Detector & Conservation Radar
 
 A production-clean FastAPI + zero-build web application for detecting endangered species and anthropogenic threats from acoustic recordings, with TDOA-based localization on a virtual 4-sensor array.
